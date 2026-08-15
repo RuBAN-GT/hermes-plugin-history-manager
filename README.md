@@ -4,11 +4,40 @@
 
 It is designed for Hermes deployments whose history is held in SQLite, including Holographic-backed setups, and for JSONL transcripts. The plugin never modifies the source database, Hermes memory, or a running session.
 
+## Problem
+
+Hermes session history can exist in several layers: SQLite state, JSONL
+transcripts, semantic search, and derived memory. Semantic search is useful for
+retrieval but is not a complete inventory: a session absent from one query may
+still exist. The same logical session can also be collected from SQLite and
+JSONL, or from a different container mount path.
+
+Without an inventory, it is not possible to state which primary transcripts
+exist, whether they were duplicated during collection, or which records still
+need factual review. This plugin addresses the inventory problem. It does not
+infer that external notes, summaries, or indexes are complete.
+
+## How it works
+
+History Manager reads supported sources read-only, normalizes messages into
+primary JSONL transcripts, and identifies a logical session by
+`profile + session_id`. It maintains a durable SQLite manifest with separate
+export and review states:
+
+- `review_status`: `new` or `reviewed`.
+- `export_status`: `complete`, `partial`, or `blocked`.
+
+An updated transcript resets its review status to `new`. The factual review
+queue contains only session metadata, source location, timestamps, message
+count, and these states. A human or separate agent can then review the cited
+primary transcript against any external target without claiming unavailable
+sessions were reviewed.
+
 ## What it creates
 
 ```text
 archive/
-  manifest.sqlite              # exported sessions and generated chunks
+  manifest.sqlite              # inventory, export/review state, and chunks
   sessions/<archive-id>.jsonl  # normalized, redacted primary transcripts
   notes/<archive-id>/0001.md   # deterministic analysis chunks
   openviking/...               # optional portable import bundle
@@ -65,6 +94,19 @@ the source database read-only and the archive directory read-write. Environment
 variables supplied by the container runtime are sufficient; secrets are neither
 read nor persisted by this plugin.
 
+### Source and redaction safety
+
+History Manager accepts session-history SQLite databases and directories of
+session JSONL files only. It refuses filenames that indicate `.env`, `auth.json`,
+credential pools, PEM files, or private keys. Do not point it at a secret store,
+authentication database, or key directory.
+
+Conversation content can still contain pasted credentials. Before writing JSONL,
+Markdown, or an OpenViking bundle, the plugin redacts common JSON/YAML and
+environment assignments, Bearer and Basic authorization headers, URI credentials,
+PEM private-key blocks, and common key prefixes. This is a safety net rather
+than a secret scanner; inspect artifacts before sharing them.
+
 ## Commands
 
 The same actions are available through the CLI and a Hermes slash command:
@@ -100,7 +142,25 @@ history-manager export --input /private/path/to/history.db --archive /private/ar
 history-manager export --source jsonl --input /private/path/to/sessions --archive /private/archive --profile main
 ```
 
-An unchanged normalized transcript is not rewritten. Common API-key, bearer-token, password, and token assignment patterns are redacted before the archive is written. Redaction is a safety belt, not a guarantee: inspect an export before sharing it.
+Logical identity is `profile + session_id`, not an absolute source path or
+collector type. The same session exported from SQLite or JSONL, or from a
+different container mount path, updates one archive record rather than creating
+a duplicate.
+
+SQLite export streams sessions in database order and does not load the full
+corpus into memory. Limits protect the process from unexpectedly large data:
+
+```text
+history-manager export --input /private/path/to/history.db \
+  --max-message-chars 1000000 --max-session-messages 100000 \
+  --max-total-bytes 1000000000
+```
+
+The command reports `partial_sessions` when an individual message or session
+limit is reached and `blocked_sessions` when the total-byte limit stops the
+export. Such exports are not complete; the CLI exits nonzero and the manifest
+records `partial` or `blocked` status. Lower limits may be appropriate for a
+constrained container.
 
 ### Produce analysis artifacts
 
@@ -112,9 +172,19 @@ history-manager chunk --archive /private/archive --max-messages 40 --max-chars 1
 history-manager bundle --archive /private/archive
 
 history-manager report --archive /private/archive
+
+# Print the factual records that need review.
+history-manager queue --archive /private/archive
+
+# Mark one complete logical session after an external factual review.
+history-manager review --archive /private/archive --profile main \
+  --session-id <session-id> --status reviewed
 ```
 
 Chunking is deterministic and regenerates the complete `notes/` tree, so old chunks cannot remain after an updated export. The `bundle` action makes no network requests; import `archive/openviking/` through the mechanism appropriate to your OpenViking deployment.
+
+`review` rejects `partial` and `blocked` sessions because they lack a complete
+primary transcript. Re-export them successfully before marking them reviewed.
 
 ## Memory and OpenViking
 

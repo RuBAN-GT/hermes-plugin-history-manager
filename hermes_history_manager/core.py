@@ -9,19 +9,39 @@ import re
 import shlex
 import shutil
 import sqlite3
+import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
-ARCHIVE_SCHEMA_VERSION = 1
+ARCHIVE_SCHEMA_VERSION = 2
 REDACTED = "[REDACTED]"
+DEFAULT_MAX_MESSAGE_CHARS = 1_000_000
+DEFAULT_MAX_SESSION_MESSAGES = 100_000
+DEFAULT_MAX_TOTAL_BYTES = 1_000_000_000
+_SECRET_NAME_PARTS = (
+    ".env",
+    "auth.json",
+    "credential",
+    "private_key",
+    "private-key",
+    "id_rsa",
+)
+_SECRET_KEY = (
+    r"(?:api[_-]?key|token|password|secret|access[_-]?token|refresh[_-]?token)"
+)
 _SECRET_PATTERNS = (
     re.compile(
-        r"(?im)(\b(?:api[_-]?key|token|password|secret|access[_-]?token|refresh[_-]?token)\b\s*[:=]\s*)([^\s'\"`]+)"
+        rf"(?ims)(?P<prefix>(?:[\"']{_SECRET_KEY}[\"']|\b{_SECRET_KEY}\b)\s*[:=]\s*)"
+        r"(?P<value>\".*?\"|'.*?'|[^\r\n,}\s]+)"
     ),
-    re.compile(r"(?im)(authorization\s*:\s*bearer\s+)([^\s]+)"),
+    re.compile(r"(?im)(authorization\s*:\s*(?:bearer|basic)\s+)([^\s]+)"),
+    re.compile(
+        r"(?is)-----BEGIN [^-]*PRIVATE KEY-----.*?-----END [^-]*PRIVATE KEY-----"
+    ),
+    re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://)[^\s/@:]+:[^\s/@]+@"),
     re.compile(r"\b(?:sk|rk)-[A-Za-z0-9_-]{6,}\b"),
 )
 _COLUMN_CANDIDATES = {
@@ -47,12 +67,71 @@ class SQLiteLayout:
     timestamp: str | None = None
 
 
+@dataclass(frozen=True)
+class ExportLimits:
+    max_message_chars: int = DEFAULT_MAX_MESSAGE_CHARS
+    max_session_messages: int = DEFAULT_MAX_SESSION_MESSAGES
+    max_total_bytes: int = DEFAULT_MAX_TOTAL_BYTES
+
+    def __post_init__(self) -> None:
+        for name, value in vars(self).items():
+            if value < 1:
+                raise CommandError(
+                    f"{name.replace('_', '-')} must be a positive integer."
+                )
+
+
+class _SessionWriter:
+    """Write one normalized session without retaining its transcript in memory."""
+
+    def __init__(self, directory: Path, session_id: str) -> None:
+        handle = tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", dir=directory, prefix=".session-", delete=False
+        )
+        self.path = Path(handle.name)
+        self.handle: TextIO = handle
+        self.session_id = session_id
+        self.hash = hashlib.sha256()
+        self.message_count = 0
+        self.first_timestamp: str | None = None
+        self.last_timestamp: str | None = None
+        self.status = "complete"
+
+    def append(self, row: dict[str, Any]) -> int:
+        encoded = json.dumps(row, ensure_ascii=False, sort_keys=True) + "\n"
+        self.handle.write(encoded)
+        data = encoded.encode("utf-8")
+        self.hash.update(data)
+        self.message_count += 1
+        timestamp = row.get("timestamp")
+        if timestamp is not None:
+            value = str(timestamp)
+            self.first_timestamp = min(self.first_timestamp or value, value)
+            self.last_timestamp = max(self.last_timestamp or value, value)
+        return len(data)
+
+    def close(self) -> None:
+        self.handle.close()
+
+    def discard(self) -> None:
+        self.close()
+        self.path.unlink(missing_ok=True)
+
+
 def redact_text(value: str) -> str:
     """Remove common credential forms before any artifact is written."""
-    result = value
-    result = _SECRET_PATTERNS[0].sub(r"\1" + REDACTED, result)
+
+    def redact_assignment(match: re.Match[str]) -> str:
+        secret = match.group("value")
+        if secret[:1] in {"'", '"'}:
+            return match.group("prefix") + secret[0] + REDACTED + secret[0]
+        return match.group("prefix") + REDACTED
+
+    result = _SECRET_PATTERNS[0].sub(redact_assignment, value)
     result = _SECRET_PATTERNS[1].sub(r"\1" + REDACTED, result)
-    return _SECRET_PATTERNS[2].sub(REDACTED, result)
+    result = _SECRET_PATTERNS[2].sub(REDACTED, result)
+    result = _SECRET_PATTERNS[3].sub(r"\1" + REDACTED + "@", result)
+    return _SECRET_PATTERNS[4].sub(REDACTED, result)
 
 
 def _digest(value: str) -> str:
@@ -63,29 +142,53 @@ def _quote(identifier: str) -> str:
     return '"' + identifier.replace('"', '""') + '"'
 
 
-def _archive_id(source: str, session_id: str) -> str:
+def _archive_id(profile: str, session_id: str) -> str:
     safe = re.sub(r"[^A-Za-z0-9_.-]+", "-", session_id).strip(".-") or "session"
-    return f"{safe[:80]}-{_digest(f'{source}:{session_id}')[:12]}"
+    return f"{safe[:80]}-{_digest(f'{profile}:{session_id}')[:12]}"
+
+
+def _assert_safe_source(path: Path) -> None:
+    name = path.name.lower()
+    if any(part in name for part in _SECRET_NAME_PARTS) or name.endswith(
+        (".pem", ".key")
+    ):
+        raise CommandError(
+            f"Refusing to read a secret file as a history source: {path.name}"
+        )
 
 
 def _normalise(
-    row: dict[str, Any], *, source: str, profile: str, session_id: str, sequence: int
-) -> dict[str, Any]:
+    row: dict[str, Any],
+    *,
+    profile: str,
+    session_id: str,
+    sequence: int,
+    limits: ExportLimits,
+) -> tuple[dict[str, Any], bool]:
     content = row.get(
         "content", row.get("text", row.get("message", row.get("body", "")))
     )
     if not isinstance(content, str):
         content = json.dumps(content, ensure_ascii=False, sort_keys=True)
-    return {
-        "schema_version": ARCHIVE_SCHEMA_VERSION,
-        "source": source,
-        "profile": profile,
-        "session_id": session_id,
-        "message_id": str(row.get("message_id") or row.get("id") or sequence),
-        "timestamp": row.get("timestamp", row.get("created_at", row.get("time"))),
-        "role": str(row.get("role") or "unknown"),
-        "content": redact_text(content),
-    }
+    content = redact_text(content)
+    partial = len(content) > limits.max_message_chars
+    if partial:
+        content = (
+            content[: limits.max_message_chars]
+            + "\n[TRUNCATED: message exceeded max-message-chars]"
+        )
+    return (
+        {
+            "schema_version": ARCHIVE_SCHEMA_VERSION,
+            "profile": profile,
+            "session_id": session_id,
+            "message_id": str(row.get("message_id") or row.get("id") or sequence),
+            "timestamp": row.get("timestamp", row.get("created_at", row.get("time"))),
+            "role": str(row.get("role") or "unknown"),
+            "content": content,
+        },
+        partial,
+    )
 
 
 def _setup_manifest(path: Path) -> sqlite3.Connection:
@@ -103,10 +206,34 @@ def _setup_manifest(path: Path) -> sqlite3.Connection:
             first_timestamp TEXT,
             last_timestamp TEXT,
             exported_at TEXT NOT NULL,
-            UNIQUE(source, profile, session_id)
+            export_status TEXT NOT NULL DEFAULT 'complete',
+            review_status TEXT NOT NULL DEFAULT 'new',
+            UNIQUE(profile, session_id)
         )
         """
     )
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(sessions)")}
+    if "export_status" not in columns:
+        connection.execute(
+            "ALTER TABLE sessions ADD COLUMN export_status "
+            "TEXT NOT NULL DEFAULT 'complete'"
+        )
+    if "review_status" not in columns:
+        connection.execute(
+            "ALTER TABLE sessions ADD COLUMN review_status TEXT NOT NULL DEFAULT 'new'"
+        )
+    unique_indexes = connection.execute("PRAGMA index_list(sessions)").fetchall()
+    has_logical_identity = any(
+        index[2]
+        and [
+            column[2]
+            for column in connection.execute(f"PRAGMA index_info({_quote(index[1])})")
+        ]
+        == ["profile", "session_id"]
+        for index in unique_indexes
+    )
+    if not has_logical_identity:
+        _migrate_manifest_identity(connection)
     connection.execute(
         """
         CREATE TABLE IF NOT EXISTS chunks (
@@ -124,8 +251,53 @@ def _setup_manifest(path: Path) -> sqlite3.Connection:
     return connection
 
 
+def _migrate_manifest_identity(connection: sqlite3.Connection) -> None:
+    """Replace the pre-v2 collector-scoped key without losing latest sessions."""
+    connection.execute("ALTER TABLE sessions RENAME TO sessions_v1")
+    connection.execute(
+        """
+        CREATE TABLE sessions (
+            archive_id TEXT PRIMARY KEY,
+            source TEXT NOT NULL,
+            profile TEXT NOT NULL,
+            session_id TEXT NOT NULL,
+            source_path TEXT NOT NULL,
+            message_count INTEGER NOT NULL,
+            transcript_hash TEXT NOT NULL,
+            first_timestamp TEXT,
+            last_timestamp TEXT,
+            exported_at TEXT NOT NULL,
+            export_status TEXT NOT NULL DEFAULT 'complete',
+            review_status TEXT NOT NULL DEFAULT 'new',
+            UNIQUE(profile, session_id)
+        )
+        """
+    )
+    connection.execute(
+        """
+        INSERT INTO sessions
+        SELECT archive_id, source, profile, session_id, source_path, message_count,
+               transcript_hash, first_timestamp, last_timestamp, exported_at,
+               export_status, review_status
+        FROM sessions_v1
+        ORDER BY exported_at
+        ON CONFLICT(profile, session_id) DO UPDATE SET
+            archive_id=excluded.archive_id, source=excluded.source,
+            source_path=excluded.source_path, message_count=excluded.message_count,
+            transcript_hash=excluded.transcript_hash,
+            first_timestamp=excluded.first_timestamp,
+            last_timestamp=excluded.last_timestamp, exported_at=excluded.exported_at,
+            export_status=excluded.export_status,
+            review_status=excluded.review_status
+        """
+    )
+    connection.execute("DROP TABLE sessions_v1")
+    connection.execute("DELETE FROM chunks")
+
+
 def inspect_sqlite(path: Path) -> dict[str, list[str]]:
-    """Return the user-visible schema needed to configure an unknown SQLite source."""
+    """Return schema data needed to configure an unknown SQLite source."""
+    _assert_safe_source(path)
     if not path.is_file():
         raise CommandError(f"SQLite database does not exist: {path}")
     connection = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
@@ -148,8 +320,7 @@ def inspect_sqlite(path: Path) -> dict[str, list[str]]:
 
 
 def _discover_layout(path: Path) -> SQLiteLayout:
-    schema = inspect_sqlite(path)
-    for table, columns_list in schema.items():
+    for table, columns_list in inspect_sqlite(path).items():
         columns = set(columns_list)
         found = {
             name: next((item for item in choices if item in columns), None)
@@ -170,107 +341,172 @@ def _discover_layout(path: Path) -> SQLiteLayout:
     )
 
 
-def _write_session(
+def _store_session(
     connection: sqlite3.Connection,
     *,
     archive_dir: Path,
     source: str,
     profile: str,
-    session_id: str,
     source_path: Path,
-    rows: list[dict[str, Any]],
+    writer: _SessionWriter,
 ) -> bool:
-    archive_id = _archive_id(f"{source}:{profile}", session_id)
-    transcript = "\n".join(
-        json.dumps(row, ensure_ascii=False, sort_keys=True) for row in rows
-    ) + ("\n" if rows else "")
-    transcript_hash = _digest(transcript)
+    writer.close()
+    archive_id = _archive_id(profile, writer.session_id)
+    transcript_hash = writer.hash.hexdigest()
     existing = connection.execute(
-        "SELECT transcript_hash FROM sessions WHERE archive_id = ?", (archive_id,)
+        "SELECT transcript_hash, export_status, review_status FROM sessions "
+        "WHERE profile = ? AND session_id = ?",
+        (profile, writer.session_id),
     ).fetchone()
-    if existing and existing[0] == transcript_hash:
-        return False
+    unchanged = existing is not None and existing[:2] == (
+        transcript_hash,
+        writer.status,
+    )
+    review_status = existing[2] if unchanged else "new"
     output = archive_dir / "sessions" / f"{archive_id}.jsonl"
     output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(transcript, encoding="utf-8")
-    timestamps = [str(row["timestamp"]) for row in rows if row["timestamp"] is not None]
+    if unchanged:
+        writer.path.unlink(missing_ok=True)
+    else:
+        os.replace(writer.path, output)
     connection.execute(
         """
         INSERT INTO sessions(
             archive_id, source, profile, session_id, source_path, message_count,
-            transcript_hash, first_timestamp, last_timestamp, exported_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(archive_id) DO UPDATE SET
-            profile=excluded.profile, source_path=excluded.source_path,
-            message_count=excluded.message_count,
+            transcript_hash, first_timestamp, last_timestamp, exported_at,
+            export_status, review_status
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(profile, session_id) DO UPDATE SET
+            archive_id=excluded.archive_id, source=excluded.source,
+            source_path=excluded.source_path, message_count=excluded.message_count,
             transcript_hash=excluded.transcript_hash,
             first_timestamp=excluded.first_timestamp,
-            last_timestamp=excluded.last_timestamp,
-            exported_at=excluded.exported_at
+            last_timestamp=excluded.last_timestamp, exported_at=excluded.exported_at,
+            export_status=excluded.export_status,
+            review_status=excluded.review_status
         """,
         (
             archive_id,
             source,
             profile,
-            session_id,
+            writer.session_id,
             str(source_path),
-            len(rows),
+            writer.message_count,
             transcript_hash,
-            min(timestamps) if timestamps else None,
-            max(timestamps) if timestamps else None,
+            writer.first_timestamp,
+            writer.last_timestamp,
             datetime.now(timezone.utc).isoformat(),
+            writer.status,
+            review_status,
         ),
     )
-    connection.execute("DELETE FROM chunks WHERE archive_id = ?", (archive_id,))
-    return True
+    if not unchanged:
+        connection.execute("DELETE FROM chunks WHERE archive_id = ?", (archive_id,))
+    return not unchanged
 
 
-def export_jsonl(*, input_dir: Path, archive_dir: Path, profile: str) -> dict[str, int]:
+def _result(
+    exported: int, unchanged: int, partial: int, blocked: int
+) -> dict[str, int]:
+    return {
+        "exported_sessions": exported,
+        "unchanged_sessions": unchanged,
+        "partial_sessions": partial,
+        "blocked_sessions": blocked,
+    }
+
+
+def _append_row(
+    writer: _SessionWriter,
+    row: dict[str, Any],
+    *,
+    profile: str,
+    sequence: int,
+    limits: ExportLimits,
+    total_bytes: int,
+) -> tuple[int, bool]:
+    if writer.message_count >= limits.max_session_messages:
+        writer.status = "partial"
+        return total_bytes, False
+    normalised, partial = _normalise(
+        row,
+        profile=profile,
+        session_id=writer.session_id,
+        sequence=sequence,
+        limits=limits,
+    )
+    encoded_size = (
+        len(json.dumps(normalised, ensure_ascii=False, sort_keys=True).encode("utf-8"))
+        + 1
+    )
+    if total_bytes + encoded_size > limits.max_total_bytes:
+        writer.status = "blocked"
+        return total_bytes, True
+    if partial:
+        writer.status = "partial"
+    return total_bytes + writer.append(normalised), False
+
+
+def export_jsonl(
+    *,
+    input_dir: Path,
+    archive_dir: Path,
+    profile: str,
+    limits: ExportLimits = ExportLimits(),
+) -> dict[str, int]:
+    _assert_safe_source(input_dir)
     if not input_dir.is_dir():
         raise CommandError(f"JSONL directory does not exist: {input_dir}")
     archive_dir.mkdir(parents=True, exist_ok=True)
     manifest = _setup_manifest(archive_dir / "manifest.sqlite")
-    source_name = f"jsonl:{_digest(str(input_dir.resolve()))[:12]}"
-    exported = unchanged = 0
+    exported = unchanged = partial = blocked = total_bytes = 0
     try:
         for path in sorted(input_dir.rglob("*.jsonl")):
-            rows = []
-            for sequence, line in enumerate(
-                path.read_text(encoding="utf-8").splitlines(), 1
-            ):
-                if not line.strip():
-                    continue
-                try:
-                    value = json.loads(line)
-                except json.JSONDecodeError as error:
-                    raise CommandError(
-                        f"Invalid JSONL in {path} line {sequence}: {error.msg}"
-                    ) from error
-                if isinstance(value, dict):
-                    rows.append(
-                        _normalise(
-                            value,
-                            source=source_name,
-                            profile=profile,
-                            session_id=path.stem,
-                            sequence=sequence,
-                        )
-                    )
-            changed = _write_session(
-                manifest,
-                archive_dir=archive_dir,
-                source=source_name,
-                profile=profile,
-                session_id=path.stem,
-                source_path=path,
-                rows=rows,
-            )
-            exported += int(changed)
-            unchanged += int(not changed)
+            _assert_safe_source(path)
+            writer = _SessionWriter(archive_dir, path.stem)
+            try:
+                with path.open(encoding="utf-8") as handle:
+                    for sequence, line in enumerate(handle, 1):
+                        if not line.strip():
+                            continue
+                        try:
+                            value = json.loads(line)
+                        except json.JSONDecodeError as error:
+                            raise CommandError(
+                                f"Invalid JSONL in {path} line {sequence}: {error.msg}"
+                            ) from error
+                        if isinstance(value, dict):
+                            total_bytes, reached_total = _append_row(
+                                writer,
+                                value,
+                                profile=profile,
+                                sequence=sequence,
+                                limits=limits,
+                                total_bytes=total_bytes,
+                            )
+                            if reached_total:
+                                blocked = 1
+                                break
+                changed = _store_session(
+                    manifest,
+                    archive_dir=archive_dir,
+                    source="jsonl",
+                    profile=profile,
+                    source_path=path,
+                    writer=writer,
+                )
+                exported += int(changed)
+                unchanged += int(not changed)
+                partial += int(writer.status == "partial")
+                if blocked:
+                    break
+            except Exception:
+                writer.discard()
+                raise
         manifest.commit()
     finally:
         manifest.close()
-    return {"exported_sessions": exported, "unchanged_sessions": unchanged}
+    return _result(exported, unchanged, partial, blocked)
 
 
 def export_sqlite(
@@ -279,13 +515,15 @@ def export_sqlite(
     archive_dir: Path,
     profile: str,
     layout: SQLiteLayout | None = None,
+    limits: ExportLimits = ExportLimits(),
 ) -> dict[str, int]:
+    _assert_safe_source(input_db)
     if not input_db.is_file():
         raise CommandError(f"SQLite database does not exist: {input_db}")
     layout = layout or _discover_layout(input_db)
-    source_name = f"sqlite:{_digest(str(input_db.resolve()))[:12]}"
     source = sqlite3.connect(f"file:{input_db}?mode=ro", uri=True)
-    grouped: dict[str, list[dict[str, Any]]] = {}
+    archive_dir.mkdir(parents=True, exist_ok=True)
+    manifest = _setup_manifest(archive_dir / "manifest.sqlite")
     selected = [
         layout.session,
         layout.role,
@@ -298,46 +536,68 @@ def export_sqlite(
         f"{_quote(column)} AS {_quote(alias)}" if column else f"NULL AS {_quote(alias)}"
         for column, alias in zip(selected, aliases)
     )
+    order = [_quote(layout.session)]
+    if layout.timestamp:
+        order.append(_quote(layout.timestamp))
+    elif layout.message_id:
+        order.append(_quote(layout.message_id))
+    order.append("rowid")
+    exported = unchanged = partial = blocked = total_bytes = 0
+    writer: _SessionWriter | None = None
     try:
-        for sequence, row in enumerate(
-            source.execute(
-                f"SELECT {expression} FROM {_quote(layout.table)} ORDER BY rowid"
-            ),
-            1,
-        ):
+        cursor = source.execute(
+            f"SELECT {expression} FROM {_quote(layout.table)} "
+            f"ORDER BY {', '.join(order)}"
+        )
+        for sequence, row in enumerate(cursor, 1):
             raw = dict(zip(aliases, row))
             session_id = str(raw["session_id"])
-            grouped.setdefault(session_id, []).append(
-                _normalise(
-                    raw,
-                    source=source_name,
-                    profile=profile,
-                    session_id=session_id,
-                    sequence=sequence,
-                )
+            if writer is None or writer.session_id != session_id:
+                if writer is not None:
+                    changed = _store_session(
+                        manifest,
+                        archive_dir=archive_dir,
+                        source="sqlite",
+                        profile=profile,
+                        source_path=input_db,
+                        writer=writer,
+                    )
+                    exported += int(changed)
+                    unchanged += int(not changed)
+                    partial += int(writer.status == "partial")
+                writer = _SessionWriter(archive_dir, session_id)
+            total_bytes, reached_total = _append_row(
+                writer,
+                raw,
+                profile=profile,
+                sequence=sequence,
+                limits=limits,
+                total_bytes=total_bytes,
             )
-    finally:
-        source.close()
-    archive_dir.mkdir(parents=True, exist_ok=True)
-    manifest = _setup_manifest(archive_dir / "manifest.sqlite")
-    exported = unchanged = 0
-    try:
-        for session_id, rows in sorted(grouped.items()):
-            changed = _write_session(
+            if reached_total:
+                blocked = 1
+                break
+        if writer is not None:
+            changed = _store_session(
                 manifest,
                 archive_dir=archive_dir,
-                source=source_name,
+                source="sqlite",
                 profile=profile,
-                session_id=session_id,
                 source_path=input_db,
-                rows=rows,
+                writer=writer,
             )
             exported += int(changed)
             unchanged += int(not changed)
+            partial += int(writer.status == "partial")
         manifest.commit()
+    except Exception:
+        if writer is not None and not writer.handle.closed:
+            writer.discard()
+        raise
     finally:
+        source.close()
         manifest.close()
-    return {"exported_sessions": exported, "unchanged_sessions": unchanged}
+    return _result(exported, unchanged, partial, blocked)
 
 
 def _read_transcript(path: Path) -> list[dict[str, Any]]:
@@ -390,12 +650,7 @@ def create_chunks(
                 for row in group:
                     timestamp = row.get("timestamp") or "unknown-time"
                     body.extend(
-                        [
-                            f"## {timestamp} | {row['role']}",
-                            "",
-                            row["content"],
-                            "",
-                        ]
+                        [f"## {timestamp} | {row['role']}", "", row["content"], ""]
                     )
                 text = "\n".join(body)
                 output = notes_dir / archive_id / f"{index:04d}.md"
@@ -444,10 +699,86 @@ def create_openviking_bundle(*, archive_dir: Path) -> dict[str, int]:
 def archive_report(archive_dir: Path) -> dict[str, int]:
     manifest = _setup_manifest(archive_dir / "manifest.sqlite")
     try:
+        export_statuses = dict(
+            manifest.execute(
+                "SELECT export_status, COUNT(*) FROM sessions GROUP BY export_status"
+            )
+        )
+        review_statuses = dict(
+            manifest.execute(
+                "SELECT review_status, COUNT(*) FROM sessions GROUP BY review_status"
+            )
+        )
         return {
-            "sessions": manifest.execute("SELECT COUNT(*) FROM sessions").fetchone()[0],
+            "sessions": sum(export_statuses.values()),
             "chunks": manifest.execute("SELECT COUNT(*) FROM chunks").fetchone()[0],
+            "new_sessions": review_statuses.get("new", 0),
+            "reviewed_sessions": review_statuses.get("reviewed", 0),
+            "partial_sessions": export_statuses.get("partial", 0),
+            "blocked_sessions": export_statuses.get("blocked", 0),
         }
+    finally:
+        manifest.close()
+
+
+def review_queue(archive_dir: Path) -> dict[str, list[dict[str, Any]]]:
+    """List factual primary-source records that still require review."""
+    manifest = _setup_manifest(archive_dir / "manifest.sqlite")
+    try:
+        rows = manifest.execute(
+            """
+            SELECT archive_id, profile, session_id, source_path, message_count,
+                   first_timestamp, last_timestamp, review_status, export_status
+            FROM sessions
+            WHERE review_status = 'new' OR export_status != 'complete'
+            ORDER BY first_timestamp, session_id
+            """
+        ).fetchall()
+        sessions = []
+        for row in rows:
+            status = row[8] if row[8] != "complete" else row[7]
+            sessions.append(
+                {
+                    "archive_id": row[0],
+                    "profile": row[1],
+                    "session_id": row[2],
+                    "source_path": row[3],
+                    "message_count": row[4],
+                    "first_timestamp": row[5],
+                    "last_timestamp": row[6],
+                    "review_status": row[7],
+                    "export_status": row[8],
+                    "status": status,
+                }
+            )
+        return {"sessions": sessions}
+    finally:
+        manifest.close()
+
+
+def set_review_status(
+    *, archive_dir: Path, profile: str, session_id: str, status: str
+) -> None:
+    if status not in {"new", "reviewed"}:
+        raise CommandError("Review status must be new or reviewed.")
+    manifest = _setup_manifest(archive_dir / "manifest.sqlite")
+    try:
+        row = manifest.execute(
+            "SELECT export_status FROM sessions WHERE profile = ? AND session_id = ?",
+            (profile, session_id),
+        ).fetchone()
+        if row is None:
+            raise CommandError(
+                f"No exported session named {session_id!r} in {profile!r}."
+            )
+        if status == "reviewed" and row[0] != "complete":
+            raise CommandError("Partial or blocked sessions cannot be marked reviewed.")
+        manifest.execute(
+            "UPDATE sessions SET review_status = ? "
+            "WHERE profile = ? AND session_id = ?",
+            (status, profile, session_id),
+        )
+        manifest.commit()
     finally:
         manifest.close()
 
@@ -475,38 +806,70 @@ class HistoryManager:
             or self._default_archive()
         )
         if command == "inspect":
-            input_path = self._input_path(options)
-            return json.dumps(inspect_sqlite(input_path), indent=2, sort_keys=True)
+            return json.dumps(inspect_sqlite(self._input_path(options)), indent=2)
         if command == "export":
-            input_path = self._input_path(options)
-            profile = options.get("profile", "default")
-            source = options.get("source", "sqlite")
-            if source == "jsonl":
-                result = export_jsonl(
-                    input_dir=input_path, archive_dir=archive, profile=profile
-                )
-            elif source == "sqlite":
-                result = export_sqlite(
-                    input_db=input_path,
-                    archive_dir=archive,
-                    profile=profile,
-                    layout=self._layout(options),
-                )
-            else:
-                raise CommandError("Source must be sqlite or jsonl.")
+            result = self._export(options, archive)
         elif command == "chunk":
             result = create_chunks(
                 archive_dir=archive,
-                max_messages=int(options.get("max-messages", "40")),
-                max_chars=int(options.get("max-chars", "12000")),
+                max_messages=self._positive_option(options, "max-messages", 40),
+                max_chars=self._positive_option(options, "max-chars", 12000),
             )
         elif command == "bundle":
             result = create_openviking_bundle(archive_dir=archive)
         elif command == "report":
             result = archive_report(archive)
+        elif command == "queue":
+            result = review_queue(archive)
+        elif command == "review":
+            session_id = options.get("session-id")
+            if not session_id:
+                raise CommandError(
+                    "Usage: review --session-id <id> [--status new|reviewed]"
+                )
+            status = options.get("status", "reviewed")
+            set_review_status(
+                archive_dir=archive,
+                profile=options.get("profile", "default"),
+                session_id=session_id,
+                status=status,
+            )
+            result = {"session_id": session_id, "review_status": status}
         else:
             raise CommandError(f"Unknown action: {command}.\n{self.usage()}")
         return json.dumps(result, sort_keys=True)
+
+    def _export(self, options: dict[str, str], archive: Path) -> dict[str, int]:
+        input_path = self._input_path(options)
+        profile = options.get("profile", "default")
+        source = options.get("source", "sqlite")
+        limits = ExportLimits(
+            max_message_chars=self._positive_option(
+                options, "max-message-chars", DEFAULT_MAX_MESSAGE_CHARS
+            ),
+            max_session_messages=self._positive_option(
+                options, "max-session-messages", DEFAULT_MAX_SESSION_MESSAGES
+            ),
+            max_total_bytes=self._positive_option(
+                options, "max-total-bytes", DEFAULT_MAX_TOTAL_BYTES
+            ),
+        )
+        if source == "jsonl":
+            return export_jsonl(
+                input_dir=input_path,
+                archive_dir=archive,
+                profile=profile,
+                limits=limits,
+            )
+        if source == "sqlite":
+            return export_sqlite(
+                input_db=input_path,
+                archive_dir=archive,
+                profile=profile,
+                layout=self._layout(options),
+                limits=limits,
+            )
+        raise CommandError("Source must be sqlite or jsonl.")
 
     def _default_archive(self) -> Path:
         home = self._environment.get("HERMES_HOME")
@@ -523,13 +886,28 @@ class HistoryManager:
         return Path(value)
 
     @staticmethod
+    def _positive_option(options: dict[str, str], name: str, default: int) -> int:
+        value = options.get(name)
+        if value is None:
+            return default
+        try:
+            number = int(value)
+        except ValueError as error:
+            raise CommandError(f"--{name} must be a positive integer.") from error
+        if number < 1:
+            raise CommandError(f"--{name} must be a positive integer.")
+        return number
+
+    @staticmethod
     def _options(tokens: list[str]) -> dict[str, str]:
         options: dict[str, str] = {}
         while tokens:
             token = tokens.pop(0)
             if not token.startswith("--"):
                 raise CommandError(f"Unexpected argument: {token}")
-            if not tokens:
+            if token in options:
+                raise CommandError(f"Option specified more than once: {token}.")
+            if not tokens or tokens[0].startswith("--"):
                 raise CommandError(f"Missing value for {token}.")
             options[token[2:]] = tokens.pop(0)
         return options
@@ -539,8 +917,7 @@ class HistoryManager:
         fields = ("table", "session-column", "role-column", "content-column")
         if not any(field in options for field in fields):
             return None
-        missing = [field for field in fields if field not in options]
-        if missing:
+        if any(field not in options for field in fields):
             raise CommandError(
                 "Explicit SQLite mapping requires "
                 + ", ".join(f"--{field}" for field in fields)
@@ -564,5 +941,8 @@ class HistoryManager:
             "       history-manager chunk [--archive <path>] "
             "[--max-messages <n>] [--max-chars <n>]\n"
             "       history-manager bundle [--archive <path>]\n"
-            "       history-manager report [--archive <path>]"
+            "       history-manager report [--archive <path>]\n"
+            "       history-manager queue [--archive <path>]\n"
+            "       history-manager review --session-id <id> "
+            "[--status new|reviewed] [--profile <name>] [--archive <path>]"
         )

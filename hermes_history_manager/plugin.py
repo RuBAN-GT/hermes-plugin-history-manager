@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import shlex
 import sqlite3
 from typing import Any
 
@@ -16,9 +18,16 @@ def _cli_setup(parser: Any) -> None:
 
 def _cli_handler(manager: HistoryManager, args: Any) -> None:
     try:
-        print(manager.execute(" ".join(args.arguments)))
-    except CommandError as error:
-        print(error)
+        result = manager.execute(shlex.join(args.arguments))
+        print(result)
+        try:
+            payload = json.loads(result)
+        except json.JSONDecodeError:
+            return
+        if payload.get("partial_sessions", 0) or payload.get("blocked_sessions", 0):
+            raise SystemExit(2)
+    except (CommandError, OSError, sqlite3.Error, ValueError) as error:
+        raise SystemExit(str(error)) from None
 
 
 def command_handler(manager: HistoryManager):
@@ -38,7 +47,7 @@ def register(ctx: Any) -> None:
         "history-manager",
         command_handler(manager),
         description="Export and prepare Hermes session history for analysis",
-        args_hint="<inspect|export|chunk|bundle|report> [options]",
+        args_hint="<inspect|export|chunk|bundle|report|queue|review> [options]",
     )
     ctx.register_cli_command(
         "history-manager",
