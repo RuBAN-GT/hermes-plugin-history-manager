@@ -1,0 +1,5 @@
+name: history-manager
+version: 0.1.0
+description: Export Hermes session history into a private, analysis-ready archive.
+author: Hermes History Manager contributors
+api_version: 1
