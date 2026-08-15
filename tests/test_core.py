@@ -8,11 +8,13 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from hermes_history_manager.core import (
     CommandError,
     ExportLimits,
     HistoryManager,
+    OpenVikingClient,
     SQLiteLayout,
     create_chunks,
     create_openviking_bundle,
@@ -22,6 +24,7 @@ from hermes_history_manager.core import (
     redact_text,
     review_queue,
     set_review_status,
+    sync_openviking,
 )
 from hermes_history_manager.plugin import _cli_handler, command_handler
 
@@ -66,12 +69,11 @@ class HistoryArchiveTests(unittest.TestCase):
             )
             self.assertIn("[REDACTED]", transcript)
             self.assertNotIn("not-a-real-token", transcript)
+            database = sqlite3.connect(source)
             self.assertEqual(
-                sqlite3.connect(source)
-                .execute("SELECT COUNT(*) FROM messages")
-                .fetchone()[0],
-                2,
+                database.execute("SELECT COUNT(*) FROM messages").fetchone()[0], 2
             )
+            database.close()
 
     def test_explicit_sqlite_layout_supports_unknown_column_names(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -191,6 +193,7 @@ class HistoryArchiveTests(unittest.TestCase):
             self.assertEqual(
                 manifest.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 1
             )
+            manifest.close()
             self.assertEqual(len(list((archive / "sessions").glob("*.jsonl"))), 1)
 
     def test_streaming_sqlite_records_partial_and_blocked_limits(self) -> None:
@@ -226,6 +229,7 @@ class HistoryArchiveTests(unittest.TestCase):
                 manifest.execute("SELECT export_status FROM sessions").fetchone()[0],
                 "partial",
             )
+            manifest.close()
             blocked_manifest = sqlite3.connect(root / "blocked" / "manifest.sqlite")
             self.assertEqual(
                 blocked_manifest.execute(
@@ -233,6 +237,7 @@ class HistoryArchiveTests(unittest.TestCase):
                 ).fetchone()[0],
                 "blocked",
             )
+            blocked_manifest.close()
 
     def test_legacy_manifest_migrates_to_logical_identity(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -273,6 +278,7 @@ class HistoryArchiveTests(unittest.TestCase):
             self.assertEqual(
                 migrated.execute("SELECT COUNT(*) FROM sessions").fetchone()[0], 1
             )
+            migrated.close()
 
     def test_manager_uses_environment_paths(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
@@ -350,6 +356,79 @@ class HistoryArchiveTests(unittest.TestCase):
                     session_id="partial",
                     status="reviewed",
                 )
+
+    def test_openviking_sync_writes_redacted_chunks_idempotently(self) -> None:
+        class FakeClient:
+            def __init__(self) -> None:
+                self.writes: list[tuple[str, str, str]] = []
+
+            def write(self, uri: str, content: str, mode: str) -> None:
+                self.writes.append((uri, content, mode))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            input_dir = root / "sessions"
+            input_dir.mkdir()
+            (input_dir / "sync.jsonl").write_text(
+                '{"role":"user","content":"token=not-a-real-token"}\n',
+                encoding="utf-8",
+            )
+            archive = root / "archive"
+            export_jsonl(input_dir=input_dir, archive_dir=archive, profile="main")
+            create_chunks(archive_dir=archive)
+            client = FakeClient()
+
+            first = sync_openviking(
+                archive_dir=archive,
+                url="http://127.0.0.1:46332",
+                api_key="not-a-real-key",
+                client=client,
+            )
+            second = sync_openviking(
+                archive_dir=archive,
+                url="http://127.0.0.1:46332",
+                api_key="not-a-real-key",
+                client=client,
+            )
+
+            self.assertEqual(first, {"created": 1, "updated": 0, "skipped": 0})
+            self.assertEqual(second, {"created": 0, "updated": 0, "skipped": 1})
+            self.assertTrue(
+                client.writes[0][0].startswith("viking://resources/hermes-history/")
+            )
+            self.assertNotIn("not-a-real-token", client.writes[0][1])
+
+    def test_openviking_client_uses_documented_authenticated_write_endpoint(
+        self,
+    ) -> None:
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args) -> None:
+                return None
+
+            @staticmethod
+            def read() -> bytes:
+                return b'{"status":"ok","result":{}}'
+
+        with patch(
+            "hermes_history_manager.core.urllib.request.urlopen",
+            return_value=FakeResponse(),
+        ) as request_call:
+            OpenVikingClient("http://127.0.0.1:46332", "not-a-real-key").write(
+                "viking://resources/hermes-history/main/session/0001.md",
+                "redacted content",
+                "create",
+            )
+
+        request = request_call.call_args.args[0]
+        self.assertEqual(
+            request.full_url,
+            "http://127.0.0.1:46332/api/v1/content/write",
+        )
+        self.assertEqual(request.get_header("Authorization"), "Bearer not-a-real-key")
+        self.assertEqual(json.loads(request.data)["mode"], "create")
 
     def test_cli_and_slash_errors_have_the_same_safe_text(self) -> None:
         manager = HistoryManager({"HISTORY_MANAGER_ARCHIVE": "/tmp/archive"})

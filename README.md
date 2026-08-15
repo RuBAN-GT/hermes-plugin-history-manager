@@ -74,6 +74,12 @@ HISTORY_MANAGER_INPUT=/private/path/to/history.db
 
 # Private output location. Defaults to $HERMES_HOME/plugin-data/history-manager/archive.
 HISTORY_MANAGER_ARCHIVE=/private/path/to/hermes-history-archive
+
+# Optional OpenViking direct sync configuration.
+HISTORY_MANAGER_OPENVIKING_URL=http://127.0.0.1:1933
+HISTORY_MANAGER_OPENVIKING_API_KEY=replace-with-a-secret-managed-by-your-runtime
+# Defaults to viking://resources/hermes-history.
+HISTORY_MANAGER_OPENVIKING_ROOT_URI=viking://resources/hermes-history
 ```
 
 When `HISTORY_MANAGER_ARCHIVE` is unset, `$HERMES_HOME` is required and the
@@ -82,9 +88,9 @@ makes the default archive profile-scoped: profiles with isolated `HERMES_HOME`
 directories do not share history artifacts. Set an explicit archive path only
 when intentionally sharing or centralizing data.
 
-Keep the archive outside a public Git repository. No OpenViking key is needed
-for the initial bundle workflow because the plugin does not guess a
-deployment-specific OpenViking HTTP API.
+Keep the archive outside a public Git repository. The API key is used only for
+the authenticated OpenViking sync command; it is never written to the archive,
+manifest, command output, or logs.
 
 ### Container deployments
 
@@ -190,6 +196,9 @@ history-manager chunk --archive /private/archive --max-messages 40 --max-chars 1
 # Copy chunk documents into an OpenViking import directory.
 history-manager bundle --archive /private/archive
 
+# Directly upsert redacted chunks into OpenViking.
+history-manager sync-openviking --archive /private/archive
+
 history-manager report --archive /private/archive
 
 # Print the factual records that need review.
@@ -209,20 +218,28 @@ primary transcript. Re-export them successfully before marking them reviewed.
 
 Hermes memory is derived context, not an authoritative session transcript. History Manager archives source messages first, allowing memory entries, summaries, external note systems, and semantic indexes to reference stable session and chunk identifiers later.
 
-OpenViking is useful as a semantic retrieval index for generated chunks. It is not used as the export inventory: a vector index cannot prove that all source sessions were exported. Direct OpenViking synchronization is intentionally not included until its deployment-specific endpoint, authentication, collection, and idempotency semantics are configured.
+OpenViking is useful as a semantic retrieval index for generated chunks. It is
+not used as the export inventory: a vector index cannot prove that all source
+sessions were exported. The manifest remains the coverage authority.
 
-Use the portable bundle workflow unless a compatible OpenViking API contract is
-available:
+`sync-openviking` uses OpenViking's documented `POST /api/v1/content/write`
+endpoint with `Authorization: Bearer <key>`. It writes only generated redacted
+Markdown chunks to deterministic URIs below
+`viking://resources/hermes-history/<profile>/<archive-id>/`. The default root
+can be changed with `HISTORY_MANAGER_OPENVIKING_ROOT_URI` or `--root-uri`.
+
+Run chunking before either sync mode:
 
 ```text
 history-manager chunk
 history-manager bundle
+# Or: history-manager sync-openviking
 ```
 
-The bundle contains no OpenViking credentials and makes no network requests.
-An opt-in direct sync must define an endpoint, authorization header, target
-collection, document payload, and idempotent update semantics; a host, custom
-port, and API key alone are not sufficient to safely infer those details.
+The bundle contains no credentials and makes no network requests. Direct sync
+stores the last OpenViking URL, target URI, and content hash in `manifest.sqlite`.
+An unchanged chunk is skipped; a changed chunk is replaced. The first sync also
+falls back from `create` to `replace` if the deterministic target already exists.
 
 ## Development
 

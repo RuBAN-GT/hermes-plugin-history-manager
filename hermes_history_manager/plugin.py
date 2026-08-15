@@ -47,7 +47,10 @@ def register(ctx: Any) -> None:
         "history-manager",
         command_handler(manager),
         description="Export and prepare Hermes session history for analysis",
-        args_hint="<inspect|export|chunk|bundle|report|queue|review> [options]",
+        args_hint=(
+            "<inspect|export|chunk|bundle|report|queue|review|sync-openviking> "
+            "[options]"
+        ),
     )
     ctx.register_cli_command(
         "history-manager",

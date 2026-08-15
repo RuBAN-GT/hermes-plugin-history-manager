@@ -10,6 +10,8 @@ import shlex
 import shutil
 import sqlite3
 import tempfile
+import urllib.error
+import urllib.request
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -243,10 +245,17 @@ def _setup_manifest(path: Path) -> sqlite3.Connection:
             message_count INTEGER NOT NULL,
             content_hash TEXT NOT NULL,
             output_path TEXT NOT NULL,
+            openviking_url TEXT,
+            openviking_uri TEXT,
+            openviking_hash TEXT,
             UNIQUE(archive_id, chunk_index)
         )
         """
     )
+    chunk_columns = {row[1] for row in connection.execute("PRAGMA table_info(chunks)")}
+    for column in ("openviking_url", "openviking_uri", "openviking_hash"):
+        if column not in chunk_columns:
+            connection.execute(f"ALTER TABLE chunks ADD COLUMN {_quote(column)} TEXT")
     connection.commit()
     return connection
 
@@ -696,6 +705,129 @@ def create_openviking_bundle(*, archive_dir: Path) -> dict[str, int]:
     return {"documents": documents}
 
 
+class OpenVikingClient:
+    """Minimal client for OpenViking's documented content-write API."""
+
+    def __init__(self, url: str, api_key: str, timeout: float = 30.0) -> None:
+        self._url = url.rstrip("/")
+        self._api_key = api_key
+        self._timeout = timeout
+
+    def write(self, uri: str, content: str, mode: str) -> None:
+        payload = json.dumps(
+            {"uri": uri, "content": content, "mode": mode, "wait": False}
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            f"{self._url}/api/v1/content/write",
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {self._api_key}",
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self._timeout) as response:
+                body = json.loads(response.read().decode("utf-8"))
+        except urllib.error.HTTPError as error:
+            if error.code == 409:
+                raise FileExistsError from error
+            raise CommandError(
+                f"OpenViking request failed with HTTP {error.code}."
+            ) from error
+        except (OSError, json.JSONDecodeError) as error:
+            raise CommandError("OpenViking request failed.") from error
+        if not isinstance(body, dict) or body.get("status") != "ok":
+            raise CommandError("OpenViking rejected the content write.")
+
+
+def _viking_root(value: str) -> str:
+    root = value.rstrip("/")
+    if not root.startswith("viking://resources/") or ".." in root.split("/"):
+        raise CommandError("OpenViking root must be below viking://resources/.")
+    return root
+
+
+def _viking_segment(value: str) -> str:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
+        raise CommandError("Profile must use safe characters for OpenViking sync.")
+    return value
+
+
+def sync_openviking(
+    *,
+    archive_dir: Path,
+    url: str,
+    api_key: str,
+    root_uri: str = "viking://resources/hermes-history",
+    client: OpenVikingClient | None = None,
+) -> dict[str, int]:
+    """Upsert redacted chunks through OpenViking's authenticated write API."""
+    if not url.startswith(("http://", "https://")):
+        raise CommandError("OpenViking URL must start with http:// or https://.")
+    if not api_key:
+        raise CommandError("OpenViking API key must not be empty.")
+    root = _viking_root(root_uri)
+    client = client or OpenVikingClient(url, api_key)
+    manifest = _setup_manifest(archive_dir / "manifest.sqlite")
+    created = updated = skipped = 0
+    try:
+        rows = manifest.execute(
+            """
+            SELECT chunks.chunk_id, chunks.content_hash, chunks.output_path,
+                   chunks.openviking_url, chunks.openviking_uri,
+                   chunks.openviking_hash, sessions.profile, chunks.archive_id,
+                   chunks.chunk_index
+            FROM chunks JOIN sessions ON chunks.archive_id = sessions.archive_id
+            ORDER BY sessions.profile, chunks.archive_id, chunks.chunk_index
+            """
+        ).fetchall()
+        for row in rows:
+            (
+                chunk_id,
+                content_hash,
+                output_path,
+                previous_url,
+                previous_uri,
+                previous_hash,
+            ) = row[:6]
+            profile, archive_id, chunk_index = row[6:]
+            uri = (
+                f"{root}/{_viking_segment(profile)}/{archive_id}/"
+                f"{int(chunk_index):04d}.md"
+            )
+            if (
+                previous_url == url
+                and previous_uri == uri
+                and previous_hash == content_hash
+            ):
+                skipped += 1
+                continue
+            path = Path(output_path)
+            if not path.is_file():
+                raise CommandError(f"Missing generated chunk: {path}")
+            content = path.read_text(encoding="utf-8")
+            mode = "replace" if previous_uri == uri else "create"
+            try:
+                client.write(uri, content, mode)
+            except FileExistsError:
+                client.write(uri, content, "replace")
+                mode = "replace"
+            manifest.execute(
+                "UPDATE chunks SET openviking_url = ?, openviking_uri = ?, "
+                "openviking_hash = ? WHERE chunk_id = ?",
+                (url, uri, content_hash, chunk_id),
+            )
+            if mode == "create":
+                created += 1
+            else:
+                updated += 1
+        manifest.commit()
+    finally:
+        manifest.close()
+    return {"created": created, "updated": updated, "skipped": skipped}
+
+
 def archive_report(archive_dir: Path) -> dict[str, int]:
     manifest = _setup_manifest(archive_dir / "manifest.sqlite")
     try:
@@ -835,6 +967,25 @@ class HistoryManager:
                 status=status,
             )
             result = {"session_id": session_id, "review_status": status}
+        elif command == "sync-openviking":
+            url = options.get("url") or self._environment.get(
+                "HISTORY_MANAGER_OPENVIKING_URL"
+            )
+            api_key = self._environment.get("HISTORY_MANAGER_OPENVIKING_API_KEY")
+            if not url:
+                raise CommandError(
+                    "Set HISTORY_MANAGER_OPENVIKING_URL or specify --url."
+                )
+            if not api_key:
+                raise CommandError("Set HISTORY_MANAGER_OPENVIKING_API_KEY.")
+            result = sync_openviking(
+                archive_dir=archive,
+                url=url,
+                api_key=api_key,
+                root_uri=options.get("root-uri")
+                or self._environment.get("HISTORY_MANAGER_OPENVIKING_ROOT_URI")
+                or "viking://resources/hermes-history",
+            )
         else:
             raise CommandError(f"Unknown action: {command}.\n{self.usage()}")
         return json.dumps(result, sort_keys=True)
@@ -945,4 +1096,6 @@ class HistoryManager:
             "       history-manager queue [--archive <path>]\n"
             "       history-manager review --session-id <id> "
             "[--status new|reviewed] [--profile <name>] [--archive <path>]"
+            "\n       history-manager sync-openviking [--url <url>] "
+            "[--root-uri <viking-uri>] [--archive <path>]"
         )
