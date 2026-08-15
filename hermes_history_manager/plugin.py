@@ -49,7 +49,7 @@ def register(ctx: Any) -> None:
         description="Export and prepare Hermes session history for analysis",
         args_hint=(
             "<inspect|export|chunk|bundle|report|queue|review|sync-openviking> "
-            "[options]"
+            "or sync-all [options]"
         ),
     )
     ctx.register_cli_command(

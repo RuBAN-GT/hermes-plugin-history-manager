@@ -199,6 +199,9 @@ history-manager bundle --archive /private/archive
 # Directly upsert redacted chunks into OpenViking.
 history-manager sync-openviking --archive /private/archive
 
+# Or run SQLite export, JSONL export, chunking, and OpenViking sync in order.
+history-manager sync-all --profile main
+
 history-manager report --archive /private/archive
 
 # Print the factual records that need review.
@@ -228,13 +231,18 @@ Markdown chunks to deterministic URIs below
 `viking://resources/hermes-history/<profile>/<archive-id>/`. The default root
 can be changed with `HISTORY_MANAGER_OPENVIKING_ROOT_URI` or `--root-uri`.
 
-Run chunking before either sync mode:
+For the separate bundle or direct-sync commands, run chunking first:
 
 ```text
 history-manager chunk
 history-manager bundle
 # Or: history-manager sync-openviking
+# `sync-all` runs its own chunking step.
 ```
+
+For a standard Hermes profile, `sync-all --profile <profile-id>` uses
+`$HERMES_HOME/state.db` and `$HERMES_HOME/sessions`. Override either source
+with `--input` or `--sessions-input` when a deployment stores history elsewhere.
 
 The bundle contains no credentials and makes no network requests. Direct sync
 stores the last OpenViking URL, target URI, and content hash in `manifest.sqlite`.

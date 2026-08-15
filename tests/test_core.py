@@ -430,6 +430,40 @@ class HistoryArchiveTests(unittest.TestCase):
         self.assertEqual(request.get_header("Authorization"), "Bearer not-a-real-key")
         self.assertEqual(json.loads(request.data)["mode"], "create")
 
+    def test_sync_all_exports_both_sources_then_chunks_and_syncs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            home = root / "profile"
+            home.mkdir()
+            self._create_messages_db(
+                home / "state.db",
+                [(1, "sqlite", "user", "sqlite message", "2026-01-01T00:00:00Z")],
+            )
+            sessions = home / "sessions"
+            sessions.mkdir()
+            (sessions / "jsonl.jsonl").write_text(
+                '{"role":"user","content":"jsonl message"}\n', encoding="utf-8"
+            )
+            manager = HistoryManager(
+                {
+                    "HERMES_HOME": str(home),
+                    "HISTORY_MANAGER_ARCHIVE": str(root / "archive"),
+                    "HISTORY_MANAGER_OPENVIKING_URL": "http://127.0.0.1:46332",
+                    "HISTORY_MANAGER_OPENVIKING_API_KEY": "not-a-real-key",
+                }
+            )
+            with patch.object(
+                HistoryManager,
+                "_sync_openviking",
+                return_value={"created": 2, "updated": 0, "skipped": 0},
+            ):
+                result = json.loads(manager.execute("sync-all --profile main"))
+
+            self.assertEqual(result["sqlite"]["exported_sessions"], 1)
+            self.assertEqual(result["jsonl"]["exported_sessions"], 1)
+            self.assertEqual(result["chunks"]["chunks"], 2)
+            self.assertEqual(result["openviking"]["created"], 2)
+
     def test_cli_and_slash_errors_have_the_same_safe_text(self) -> None:
         manager = HistoryManager({"HISTORY_MANAGER_ARCHIVE": "/tmp/archive"})
         raw_args = "chunk --max-messages nope"

@@ -968,24 +968,9 @@ class HistoryManager:
             )
             result = {"session_id": session_id, "review_status": status}
         elif command == "sync-openviking":
-            url = options.get("url") or self._environment.get(
-                "HISTORY_MANAGER_OPENVIKING_URL"
-            )
-            api_key = self._environment.get("HISTORY_MANAGER_OPENVIKING_API_KEY")
-            if not url:
-                raise CommandError(
-                    "Set HISTORY_MANAGER_OPENVIKING_URL or specify --url."
-                )
-            if not api_key:
-                raise CommandError("Set HISTORY_MANAGER_OPENVIKING_API_KEY.")
-            result = sync_openviking(
-                archive_dir=archive,
-                url=url,
-                api_key=api_key,
-                root_uri=options.get("root-uri")
-                or self._environment.get("HISTORY_MANAGER_OPENVIKING_ROOT_URI")
-                or "viking://resources/hermes-history",
-            )
+            result = self._sync_openviking(options, archive)
+        elif command == "sync-all":
+            result = self._sync_all(options, archive)
         else:
             raise CommandError(f"Unknown action: {command}.\n{self.usage()}")
         return json.dumps(result, sort_keys=True)
@@ -994,17 +979,7 @@ class HistoryManager:
         input_path = self._input_path(options)
         profile = options.get("profile", "default")
         source = options.get("source", "sqlite")
-        limits = ExportLimits(
-            max_message_chars=self._positive_option(
-                options, "max-message-chars", DEFAULT_MAX_MESSAGE_CHARS
-            ),
-            max_session_messages=self._positive_option(
-                options, "max-session-messages", DEFAULT_MAX_SESSION_MESSAGES
-            ),
-            max_total_bytes=self._positive_option(
-                options, "max-total-bytes", DEFAULT_MAX_TOTAL_BYTES
-            ),
-        )
+        limits = self._limits(options)
         if source == "jsonl":
             return export_jsonl(
                 input_dir=input_path,
@@ -1022,13 +997,93 @@ class HistoryManager:
             )
         raise CommandError("Source must be sqlite or jsonl.")
 
+    def _limits(self, options: dict[str, str]) -> ExportLimits:
+        return ExportLimits(
+            max_message_chars=self._positive_option(
+                options, "max-message-chars", DEFAULT_MAX_MESSAGE_CHARS
+            ),
+            max_session_messages=self._positive_option(
+                options, "max-session-messages", DEFAULT_MAX_SESSION_MESSAGES
+            ),
+            max_total_bytes=self._positive_option(
+                options, "max-total-bytes", DEFAULT_MAX_TOTAL_BYTES
+            ),
+        )
+
+    def _sync_openviking(
+        self, options: dict[str, str], archive: Path
+    ) -> dict[str, int]:
+        url = options.get("url") or self._environment.get(
+            "HISTORY_MANAGER_OPENVIKING_URL"
+        )
+        api_key = self._environment.get("HISTORY_MANAGER_OPENVIKING_API_KEY")
+        if not url:
+            raise CommandError("Set HISTORY_MANAGER_OPENVIKING_URL or specify --url.")
+        if not api_key:
+            raise CommandError("Set HISTORY_MANAGER_OPENVIKING_API_KEY.")
+        return sync_openviking(
+            archive_dir=archive,
+            url=url,
+            api_key=api_key,
+            root_uri=options.get("root-uri")
+            or self._environment.get("HISTORY_MANAGER_OPENVIKING_ROOT_URI")
+            or "viking://resources/hermes-history",
+        )
+
+    def _sync_all(self, options: dict[str, str], archive: Path) -> dict[str, Any]:
+        home = self._hermes_home()
+        profile = options.get("profile", "default")
+        limits = self._limits(options)
+        sqlite_input = Path(
+            options.get("input")
+            or self._environment.get("HISTORY_MANAGER_INPUT")
+            or home / "state.db"
+        )
+        sessions_input = Path(
+            options.get("sessions-input")
+            or self._environment.get("HISTORY_MANAGER_SESSIONS_INPUT")
+            or home / "sessions"
+        )
+        sqlite_result = export_sqlite(
+            input_db=sqlite_input,
+            archive_dir=archive,
+            profile=profile,
+            layout=self._layout(options),
+            limits=limits,
+        )
+        jsonl_result = export_jsonl(
+            input_dir=sessions_input,
+            archive_dir=archive,
+            profile=profile,
+            limits=limits,
+        )
+        chunks = create_chunks(
+            archive_dir=archive,
+            max_messages=self._positive_option(options, "max-messages", 40),
+            max_chars=self._positive_option(options, "max-chars", 12000),
+        )
+        openviking = self._sync_openviking(options, archive)
+        return {
+            "sqlite": sqlite_result,
+            "jsonl": jsonl_result,
+            "chunks": chunks,
+            "openviking": openviking,
+            "partial_sessions": (
+                sqlite_result["partial_sessions"] + jsonl_result["partial_sessions"]
+            ),
+            "blocked_sessions": (
+                sqlite_result["blocked_sessions"] + jsonl_result["blocked_sessions"]
+            ),
+        }
+
     def _default_archive(self) -> Path:
+        return self._hermes_home() / "plugin-data" / "history-manager" / "archive"
+
+    def _hermes_home(self) -> Path:
         home = self._environment.get("HERMES_HOME")
         if not home:
-            raise CommandError(
-                "Set HERMES_HOME or specify --archive / HISTORY_MANAGER_ARCHIVE."
-            )
-        return Path(home) / "plugin-data" / "history-manager" / "archive"
+            raise CommandError("Set HERMES_HOME or specify HISTORY_MANAGER_ARCHIVE.")
+        return Path(home)
 
     def _input_path(self, options: dict[str, str]) -> Path:
         value = options.get("input") or self._environment.get("HISTORY_MANAGER_INPUT")
@@ -1098,4 +1153,6 @@ class HistoryManager:
             "[--status new|reviewed] [--profile <name>] [--archive <path>]"
             "\n       history-manager sync-openviking [--url <url>] "
             "[--root-uri <viking-uri>] [--archive <path>]"
+            "\n       history-manager sync-all --profile <name> [--input <state-db>] "
+            "[--sessions-input <sessions-dir>] [--archive <path>]"
         )
