@@ -50,7 +50,7 @@ The JSONL transcripts are the primary archive. Markdown notes are reproducible d
 Install directly from a GitHub repository after publishing it:
 
 ```bash
-hermes plugins install OWNER/hermes-plugin-history-manager --enable --force
+hermes plugins install RuBAN-GT/hermes-plugin-history-manager --enable --force
 ```
 
 For local development:
@@ -142,6 +142,25 @@ history-manager export --input /private/path/to/history.db --archive /private/ar
 history-manager export --source jsonl --input /private/path/to/sessions --archive /private/archive --profile main
 ```
 
+### Export an entire profile
+
+When a Hermes profile provides both a session SQLite database and JSONL
+transcripts, export both sources into the same archive with the same stable
+profile identifier. The manifest merges records with the same
+`profile + session_id` identity.
+
+```text
+# Primary database source.
+history-manager export --input "$HERMES_HOME/state.db" --profile <profile-id>
+
+# Transcript source. This complements SQLite; it is not a separate archive.
+history-manager export --source jsonl --input "$HERMES_HOME/sessions" \
+  --profile <profile-id>
+```
+
+Only use session-history sources. Never use authentication files, credential
+pools, memory stores, response stores, or secret directories as input.
+
 Logical identity is `profile + session_id`, not an absolute source path or
 collector type. The same session exported from SQLite or JSONL, or from a
 different container mount path, updates one archive record rather than creating
@@ -191,6 +210,19 @@ primary transcript. Re-export them successfully before marking them reviewed.
 Hermes memory is derived context, not an authoritative session transcript. History Manager archives source messages first, allowing memory entries, summaries, external note systems, and semantic indexes to reference stable session and chunk identifiers later.
 
 OpenViking is useful as a semantic retrieval index for generated chunks. It is not used as the export inventory: a vector index cannot prove that all source sessions were exported. Direct OpenViking synchronization is intentionally not included until its deployment-specific endpoint, authentication, collection, and idempotency semantics are configured.
+
+Use the portable bundle workflow unless a compatible OpenViking API contract is
+available:
+
+```text
+history-manager chunk
+history-manager bundle
+```
+
+The bundle contains no OpenViking credentials and makes no network requests.
+An opt-in direct sync must define an endpoint, authorization header, target
+collection, document payload, and idempotent update semantics; a host, custom
+port, and API key alone are not sufficient to safely infer those details.
 
 ## Development
 
